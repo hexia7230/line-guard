@@ -1,0 +1,1205 @@
+// 回線ガード (LineGuard)
+// Starlink (Wi-Fi) を主に使い、途切れたら即 Smart (有線) へ VPN の道を移し、戻ったら Starlink へ戻す。
+// VPN は NordVPN のサーバーへ WireGuard (NordLynx と同じ方式) で直接つなぐ。外から見える IP は変わらない。
+// Virtual Desktop 用の有線 LAN の経路には触らない。
+// ビルド: build.cmd (Windows 付属の csc.exe、C# 5)
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.ServiceProcess;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace LineGuard
+{
+    static class Program
+    {
+        public const string TaskName = "LineGuard";
+        public const string AppTitle = "回線ガード";
+
+        [STAThread]
+        static void Main(string[] args)
+        {
+            bool tray = args.Contains("--tray");
+            bool isAdmin = new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
+
+            bool created = false;
+            Mutex mutex = null;
+            try { mutex = new Mutex(true, "Local\\LineGuardApp", out created); }
+            catch (UnauthorizedAccessException) { created = false; }
+            if (!created)
+            {
+                try { EventWaitHandle.OpenExisting("Local\\LineGuardShow").Set(); } catch { }
+                return;
+            }
+
+            if (!isAdmin)
+            {
+                // 管理者で動かす必要がある。自動起動のタスクがあれば UAC なしで起動できる。
+                mutex.ReleaseMutex(); mutex.Dispose();
+                if (!tray) { try { Registry.SetValue(@"HKEY_CURRENT_USER\Software\LineGuard", "ShowOnStart", 1); } catch { } }
+                if (Util.Run("schtasks.exe", "/Run /TN " + TaskName).Exit == 0) return;
+                try
+                {
+                    var psi = new ProcessStartInfo(Application.ExecutablePath, string.Join(" ", args));
+                    psi.Verb = "runas"; psi.UseShellExecute = true;
+                    Process.Start(psi);
+                }
+                catch { }
+                return;
+            }
+
+            bool show = !tray;
+            try
+            {
+                object v = Registry.GetValue(@"HKEY_CURRENT_USER\Software\LineGuard", "ShowOnStart", 0);
+                if (v is int && (int)v == 1) show = true;
+                Registry.SetValue(@"HKEY_CURRENT_USER\Software\LineGuard", "ShowOnStart", 0);
+            }
+            catch { }
+
+            var sec = new EventWaitHandleSecurity();
+            sec.AddAccessRule(new EventWaitHandleAccessRule(new SecurityIdentifier(WellKnownSidType.WorldSid, null),
+                EventWaitHandleRights.Synchronize | EventWaitHandleRights.Modify, AccessControlType.Allow));
+            bool c2;
+            var showEv = new EventWaitHandle(false, EventResetMode.AutoReset, "Local\\LineGuardShow", out c2, sec);
+
+            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            var form = new MainForm(show, showEv);
+            Application.Run(form);
+            GC.KeepAlive(mutex);
+        }
+    }
+
+    // ---------------------------------------------------------------- 小道具
+    class RunResult { public int Exit; public string Out; }
+
+    static class Util
+    {
+        public static RunResult Run(string exe, string a)
+        {
+            var r = new RunResult { Exit = -1, Out = "" };
+            try
+            {
+                var psi = new ProcessStartInfo(exe, a);
+                psi.UseShellExecute = false; psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true; psi.RedirectStandardError = true;
+                using (var p = Process.Start(psi))
+                {
+                    var err = p.StandardError.ReadToEndAsync();
+                    string o = p.StandardOutput.ReadToEnd();
+                    p.WaitForExit();
+                    r.Exit = p.ExitCode; r.Out = o + err.Result;
+                }
+            }
+            catch (Exception e) { r.Out = e.Message; }
+            return r;
+        }
+
+        public static string DataDir
+        {
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "LineGuard"); }
+        }
+
+        // 秘密の鍵を置くので、管理者と SYSTEM だけが読めるフォルダーにする
+        public static void EnsureDataDir()
+        {
+            string dir = DataDir;
+            Directory.CreateDirectory(dir);
+            var ds = new DirectorySecurity();
+            ds.SetAccessRuleProtection(true, false);
+            var inh = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+            ds.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+                FileSystemRights.FullControl, inh, PropagationFlags.None, AccessControlType.Allow));
+            ds.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+                FileSystemRights.FullControl, inh, PropagationFlags.None, AccessControlType.Allow));
+            try { Directory.SetAccessControl(dir, ds); } catch { }
+        }
+
+        public static string Protect(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            return Convert.ToBase64String(ProtectedData.Protect(Encoding.UTF8.GetBytes(s), null, DataProtectionScope.CurrentUser));
+        }
+
+        public static string Unprotect(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            try { return Encoding.UTF8.GetString(ProtectedData.Unprotect(Convert.FromBase64String(s), null, DataProtectionScope.CurrentUser)); }
+            catch { return ""; }
+        }
+
+        public static NetworkInterface FindNic(string name)
+        {
+            foreach (var n in NetworkInterface.GetAllNetworkInterfaces())
+                if (string.Equals(n.Name, name, StringComparison.OrdinalIgnoreCase)) return n;
+            return null;
+        }
+
+        public static int IfIndex(string name)
+        {
+            var n = FindNic(name);
+            if (n == null) return -1;
+            try { return n.GetIPProperties().GetIPv4Properties().Index; } catch { return -1; }
+        }
+
+        public static long NicBytes(string name)
+        {
+            var n = FindNic(name);
+            if (n == null) return 0;
+            try { var s = n.GetIPStatistics(); return s.BytesReceived + s.BytesSent; } catch { return 0; }
+        }
+
+        public static string HttpGet(string url, string user, string pass)
+        {
+            using (var wc = new WebClient())
+            {
+                wc.Encoding = Encoding.UTF8;
+                wc.Headers[HttpRequestHeader.UserAgent] = "LineGuard/1.0";
+                if (user != null)
+                    wc.Headers[HttpRequestHeader.Authorization] = "Basic " + Convert.ToBase64String(Encoding.ASCII.GetBytes(user + ":" + pass));
+                return wc.DownloadString(url);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- 設定
+    class Settings
+    {
+        public string WifiName = "Wi-Fi";
+        public string EthName = "Ethernet";
+        public string Gateway = "192.168.1.1";
+        public string Country = "Japan";
+        public int FailMs = 1000;
+        public int SmartDelayMs = 80;      // Smart の写しを遅らせる時間。ふだんの下りを Starlink に寄せるため
+        public bool AutoVpn = true;
+        public bool AutoStart = true;
+        public string Mode = "dup";        // dup (両方に送る) / starlink / smart
+        public string TokenEnc = "";
+        public string KeyEnc = "";
+        public string ServerHost = "";
+        public string ServerIp = "";
+        public string ServerKey = "";
+        public string ServerCountry = "";
+        public long SmartBytesTotal = 0;
+        public long SmartMsTotal = 0;
+        public int SwitchCountTotal = 0;
+        public bool FirstRunDone = false;
+
+        static string FilePath { get { return Path.Combine(Util.DataDir, "settings.ini"); } }
+
+        public static Settings Load()
+        {
+            var s = new Settings();
+            try
+            {
+                if (!File.Exists(FilePath)) return s;
+                foreach (var line in File.ReadAllLines(FilePath, Encoding.UTF8))
+                {
+                    int i = line.IndexOf('=');
+                    if (i <= 0) continue;
+                    string k = line.Substring(0, i).Trim(), v = line.Substring(i + 1).Trim();
+                    var f = typeof(Settings).GetField(k);
+                    if (f == null) continue;
+                    if (f.FieldType == typeof(string)) f.SetValue(s, v);
+                    else if (f.FieldType == typeof(int)) { int n; if (int.TryParse(v, out n)) f.SetValue(s, n); }
+                    else if (f.FieldType == typeof(long)) { long n; if (long.TryParse(v, out n)) f.SetValue(s, n); }
+                    else if (f.FieldType == typeof(bool)) f.SetValue(s, v == "1" || v.ToLower() == "true");
+                }
+            }
+            catch { }
+            return s;
+        }
+
+        public void Save()
+        {
+            try
+            {
+                var sb = new StringBuilder();
+                foreach (var f in typeof(Settings).GetFields())
+                {
+                    if (f.IsStatic) continue;
+                    object v = f.GetValue(this);
+                    if (v is bool) v = ((bool)v) ? "1" : "0";
+                    sb.AppendLine(f.Name + "=" + v);
+                }
+                File.WriteAllText(FilePath, sb.ToString(), new UTF8Encoding(false));
+            }
+            catch { }
+        }
+    }
+
+    // ---------------------------------------------------------------- 計測
+    class Sample { public long T; public bool Ok; public long Rtt; }
+
+    class LineStats
+    {
+        readonly Queue<Sample> q = new Queue<Sample>();
+        readonly object lk = new object();
+        public long LastOk = -1;
+        public void Add(long now, bool ok, long rtt)
+        {
+            lock (lk)
+            {
+                q.Enqueue(new Sample { T = now, Ok = ok, Rtt = rtt });
+                while (q.Count > 0 && now - q.Peek().T > 30000) q.Dequeue();
+                if (ok) LastOk = now;
+            }
+        }
+        public void Get(out int lossPct, out long avgRtt, out int count)
+        {
+            lock (lk)
+            {
+                count = q.Count;
+                if (count == 0) { lossPct = 0; avgRtt = -1; return; }
+                int okc = 0; long sum = 0;
+                foreach (var s in q) if (s.Ok) { okc++; sum += s.Rtt; }
+                lossPct = (int)Math.Round(100.0 * (count - okc) / count);
+                avgRtt = okc > 0 ? sum / okc : -1;
+            }
+        }
+    }
+
+    enum PathKind { Starlink, Smart }
+
+    // ---------------------------------------------------------------- 中継役
+    // WireGuard は 127.0.0.1:51821 へ送る。ここで受けて、同じ通信を Starlink と Smart の両方から VPN サーバーへ送る。
+    // サーバーは同じ通信の 2 つ目を捨てる (WireGuard の再送の防止)。下りは先に届いた側の回線へ返ってくる。
+    // Smart の写しを少し遅らせるので、ふだんは Starlink が先に届き、下りは Starlink に寄る。
+    class Relay
+    {
+        public const int LocalPort = 51821;
+        readonly Engine eng;
+        Socket loc;
+        Socket sw, se;
+        string swIp = "", seIp = "";
+        volatile IPEndPoint wgEp;
+        IPEndPoint server;
+        volatile bool on;
+        readonly Queue<KeyValuePair<long, byte[]>> delayQ = new Queue<KeyValuePair<long, byte[]>>();
+        readonly AutoResetEvent delayEv = new AutoResetEvent(false);
+        public long BytesStarUp, BytesStarDown, BytesSmartUp, BytesSmartDown;
+        public long LastDownStar = -1, LastDownSmart = -1;
+
+        [System.Runtime.InteropServices.DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint p);
+
+        public Relay(Engine e) { eng = e; }
+
+        static Socket NewUdp()
+        {
+            var s = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            try { s.IOControl(-1744830452, new byte[] { 0, 0, 0, 0 }, null); } catch { }   // ICMP の到達不能で受信が止まらないように
+            s.ReceiveBufferSize = 4 * 1024 * 1024; s.SendBufferSize = 4 * 1024 * 1024;
+            return s;
+        }
+
+        public void Start(string serverIp)
+        {
+            timeBeginPeriod(1);
+            server = new IPEndPoint(IPAddress.Parse(serverIp), 51820);
+            loc = NewUdp();
+            loc.Bind(new IPEndPoint(IPAddress.Loopback, LocalPort));
+            on = true;
+            Rebind();
+            new Thread(LocalLoop) { IsBackground = true, Priority = ThreadPriority.AboveNormal }.Start();
+            new Thread(DelayLoop) { IsBackground = true, Priority = ThreadPriority.AboveNormal }.Start();
+            new Thread(() => { while (on) { Thread.Sleep(2000); try { Rebind(); } catch { } } }) { IsBackground = true }.Start();
+        }
+
+        public void Stop()
+        {
+            on = false;
+            delayEv.Set();
+            try { if (loc != null) loc.Close(); } catch { }
+            try { if (sw != null) sw.Close(); } catch { }
+            try { if (se != null) se.Close(); } catch { }
+            sw = se = null; swIp = seIp = "";
+        }
+
+        static string NicIp(string name)
+        {
+            var n = Util.FindNic(name);
+            if (n == null || n.OperationalStatus != OperationalStatus.Up) return "";
+            foreach (var a in n.GetIPProperties().UnicastAddresses)
+                if (a.Address.AddressFamily == AddressFamily.InterNetwork) return a.Address.ToString();
+            return "";
+        }
+
+        // 回線ごとの送り口を、その回線の IP に結びつける (Windows はその回線の道から出す)。IP が変わったら作り直す。
+        void Rebind()
+        {
+            string wi = NicIp(eng.S.WifiName), ei = NicIp(eng.S.EthName);
+            if (wi != swIp)
+            {
+                try { if (sw != null) sw.Close(); } catch { }
+                sw = null; swIp = wi;
+                if (wi != "") { var s = NewUdp(); s.Bind(new IPEndPoint(IPAddress.Parse(wi), 0)); sw = s; StartRecv(s, false); }
+            }
+            if (ei != seIp)
+            {
+                try { if (se != null) se.Close(); } catch { }
+                se = null; seIp = ei;
+                if (ei != "") { var s = NewUdp(); s.Bind(new IPEndPoint(IPAddress.Parse(ei), 0)); se = s; StartRecv(s, true); }
+            }
+        }
+
+        void StartRecv(Socket s, bool smart)
+        {
+            new Thread(() =>
+            {
+                var buf = new byte[65536];
+                EndPoint from = new IPEndPoint(IPAddress.Any, 0);
+                while (on)
+                {
+                    int n;
+                    try { n = s.ReceiveFrom(buf, ref from); }
+                    catch (ObjectDisposedException) { return; }
+                    catch (SocketException) { if (!on) return; Thread.Sleep(5); continue; }
+                    var f = (IPEndPoint)from;
+                    if (!f.Address.Equals(server.Address)) continue;
+                    var ep = wgEp;
+                    if (ep == null) continue;
+                    try { loc.SendTo(buf, n, SocketFlags.None, ep); } catch { }
+                    long now = eng.Now;
+                    if (smart) { LastDownSmart = now; Interlocked.Add(ref BytesSmartDown, n); }
+                    else { LastDownStar = now; Interlocked.Add(ref BytesStarDown, n); }
+                }
+            }) { IsBackground = true, Priority = ThreadPriority.AboveNormal }.Start();
+        }
+
+        void SendStar(byte[] p, int n)
+        {
+            var s = sw; if (s == null) return;
+            try { s.SendTo(p, n, SocketFlags.None, server); Interlocked.Add(ref BytesStarUp, n); } catch { }
+        }
+
+        void SendSmart(byte[] p, int n)
+        {
+            var s = se; if (s == null) return;
+            try { s.SendTo(p, n, SocketFlags.None, server); Interlocked.Add(ref BytesSmartUp, n); } catch { }
+        }
+
+        void LocalLoop()
+        {
+            var buf = new byte[65536];
+            EndPoint from = new IPEndPoint(IPAddress.Any, 0);
+            while (on)
+            {
+                int n;
+                try { n = loc.ReceiveFrom(buf, ref from); }
+                catch (ObjectDisposedException) { return; }
+                catch (SocketException) { if (!on) return; continue; }
+                var f = (IPEndPoint)from;
+                if (!IPAddress.IsLoopback(f.Address)) continue;
+                wgEp = f;
+                string mode = eng.S.Mode;
+                long now = eng.Now;
+                if (mode != "smart") SendStar(buf, n);
+                if (mode == "starlink") continue;
+                int delay = eng.S.SmartDelayMs;
+                if (mode == "smart" || delay <= 0 || !eng.StarHealthy(now))
+                {
+                    SendSmart(buf, n);
+                }
+                else
+                {
+                    var copy = new byte[n]; Buffer.BlockCopy(buf, 0, copy, 0, n);
+                    lock (delayQ) delayQ.Enqueue(new KeyValuePair<long, byte[]>(now + delay, copy));
+                    delayEv.Set();
+                }
+            }
+        }
+
+        void DelayLoop()
+        {
+            while (on)
+            {
+                KeyValuePair<long, byte[]> item;
+                bool has;
+                lock (delayQ) { has = delayQ.Count > 0; item = has ? delayQ.Peek() : default(KeyValuePair<long, byte[]>); }
+                if (!has) { delayEv.WaitOne(200); continue; }
+                long now = eng.Now;
+                // Starlink が途切れたら、待たせている写しをすぐ送る
+                if (item.Key > now && eng.StarHealthy(now)) { delayEv.WaitOne((int)Math.Min(item.Key - now, 50)); continue; }
+                lock (delayQ) delayQ.Dequeue();
+                SendSmart(item.Value, item.Value.Length);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- 本体
+    class Engine
+    {
+        public const string TunnelName = "LineGuard";
+        static readonly string WgDir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "WireGuard");
+        static readonly string[] StarProbes = { "1.0.0.1", "9.9.9.9" };
+        const string SmartProbe = "8.8.4.4";
+        const string VpnProbe = "103.86.96.100";   // NordVPN の DNS。トンネルの中を通る
+
+        public readonly Settings S;
+        public readonly LineStats Star = new LineStats(), Smart = new LineStats(), Vpn = new LineStats();
+        readonly Stopwatch clock = Stopwatch.StartNew();
+        public long Now { get { return clock.ElapsedMilliseconds; } }
+
+        readonly object lk = new object();
+        volatile bool alive = true;
+        public volatile bool Running = false;
+        public volatile bool Busy = false;
+        public PathKind Path = PathKind.Starlink;     // 下りがいまどちらから届いているか
+        long smartSince = -1;
+        long smartBytesBase = 0;                      // 前回までの Smart の使用量 (起動ごとの中継役の数え始め)
+        Relay relay;
+        public long HandshakeAgeSec = -1;
+        public string Status = "停止中";
+
+        public event Action<string> OnLog;
+
+        public Engine(Settings s) { S = s; if (S.Mode == "auto") S.Mode = "dup"; }
+
+        public void Log(string m)
+        {
+            string line = DateTime.Now.ToString("MM/dd HH:mm:ss") + "  " + m;
+            try { File.AppendAllText(System.IO.Path.Combine(Util.DataDir, "log.txt"), line + Environment.NewLine, Encoding.UTF8); } catch { }
+            var h = OnLog; if (h != null) h(line);
+        }
+
+        public void StartProbes()
+        {
+            // 前回の残りのトンネルがあると、中継役なしでネットが止まるので先に外す
+            if (ServiceExists())
+            {
+                Log("前回のトンネルが残っていたので外しました");
+                RemoveTunnelService(System.IO.Path.Combine(WgDir, "wireguard.exe"));
+            }
+            AddProbeRoutes();
+            // 起動直後は Wi-Fi がまだつながっていないことがあるので、見張りの道を置き直し続ける
+            new Thread(() => { while (alive) { Thread.Sleep(10000); try { if (alive) AddProbeRoutes(); } catch { } } }) { IsBackground = true }.Start();
+            foreach (var t in StarProbes) { string tt = t; new Thread(() => ProbeLoop(tt, 200, 600, Star)) { IsBackground = true }.Start(); }
+            new Thread(() => ProbeLoop(SmartProbe, 1000, 1000, Smart)) { IsBackground = true }.Start();
+            new Thread(() => ProbeLoop(VpnProbe, 1000, 1500, Vpn)) { IsBackground = true }.Start();
+            new Thread(PathLoop) { IsBackground = true }.Start();
+            new Thread(HandshakeLoop) { IsBackground = true }.Start();
+        }
+
+        void AddProbeRoutes()
+        {
+            int wifi = Util.IfIndex(S.WifiName), eth = Util.IfIndex(S.EthName);
+            foreach (var t in StarProbes) RouteAdd(t, wifi);
+            RouteAdd(SmartProbe, eth);
+        }
+
+        void RemoveProbeRoutes()
+        {
+            int wifi = Util.IfIndex(S.WifiName), eth = Util.IfIndex(S.EthName);
+            foreach (var t in StarProbes) RouteDel(t, wifi);
+            RouteDel(SmartProbe, eth);
+        }
+
+        void RouteAdd(string ip, int ifIdx)
+        {
+            if (ifIdx < 0) return;
+            Util.Run("netsh.exe", string.Format("interface ipv4 add route {0}/32 {1} {2} metric=1 store=active", ip, ifIdx, S.Gateway));
+        }
+
+        void RouteDel(string ip, int ifIdx)
+        {
+            if (ifIdx < 0) return;
+            Util.Run("netsh.exe", string.Format("interface ipv4 delete route {0}/32 {1} {2} store=active", ip, ifIdx, S.Gateway));
+        }
+
+        void ProbeLoop(string target, int everyMs, int timeoutMs, LineStats st)
+        {
+            var ping = new Ping();
+            var buf = new byte[16];
+            while (alive)
+            {
+                long t0 = Now;
+                if (st != Vpn || Running)
+                {
+                    bool ok = false; long rtt = 0;
+                    try { var r = ping.Send(target, timeoutMs, buf); ok = r.Status == IPStatus.Success; rtt = r.RoundtripTime; }
+                    catch { }
+                    st.Add(Now, ok, rtt);
+                }
+                long el = Now - t0;
+                if (el < everyMs) Thread.Sleep((int)(everyMs - el));
+            }
+        }
+
+        public bool StarHealthy(long now) { return Star.LastOk >= 0 && now - Star.LastOk < S.FailMs; }
+        public bool SmartHealthy(long now) { return Smart.LastOk >= 0 && now - Smart.LastOk < 3000; }
+
+        // 下りがどちらの回線から届いているかを見て、移ったら記録する
+        void PathLoop()
+        {
+            while (alive)
+            {
+                Thread.Sleep(100);
+                var r = relay;
+                if (!Running || r == null) continue;
+                long ls = r.LastDownStar, lm = r.LastDownSmart;
+                if (ls < 0 && lm < 0) continue;
+                PathKind now = lm > ls ? PathKind.Smart : PathKind.Starlink;
+                if (now == Path) continue;
+                long t = Now;
+                lock (lk)
+                {
+                    if (now == PathKind.Smart) { smartSince = t; S.SwitchCountTotal++; }
+                    else if (smartSince >= 0) { S.SmartMsTotal += t - smartSince; smartSince = -1; }
+                    Path = now;
+                }
+                Log(now == PathKind.Smart ? "下りが Smart に移りました（Starlink の途切れ）" : "下りが Starlink に戻りました");
+            }
+        }
+
+        public long SmartMsNow()
+        {
+            lock (lk) return S.SmartMsTotal + (smartSince >= 0 ? Now - smartSince : 0);
+        }
+
+        // Smart を通った VPN の通信量 (上り + 下り)。VD の通信は含まない。
+        public long SmartBytesNow()
+        {
+            var r = relay;
+            long cur = r == null ? 0 : Interlocked.Read(ref r.BytesSmartUp) + Interlocked.Read(ref r.BytesSmartDown);
+            return smartBytesBase + cur;
+        }
+
+        void HandshakeLoop()
+        {
+            string wg = System.IO.Path.Combine(WgDir, "wg.exe");
+            while (alive)
+            {
+                Thread.Sleep(3000);
+                if (!Running || !File.Exists(wg)) { HandshakeAgeSec = -1; continue; }
+                var r = Util.Run(wg, "show " + TunnelName + " latest-handshakes");
+                long best = 0;
+                foreach (var line in r.Out.Split('\n'))
+                {
+                    var parts = line.Trim().Split('\t');
+                    long t; if (parts.Length == 2 && long.TryParse(parts[1], out t)) best = Math.Max(best, t);
+                }
+                HandshakeAgeSec = best > 0 ? DateTimeOffset.UtcNow.ToUnixTimeSeconds() - best : -1;
+            }
+        }
+
+        // ------------------------------------------------ VPN の開始と停止
+        public void StartVpn()
+        {
+            if (Running || Busy) return;
+            Busy = true;
+            try
+            {
+                Status = "開始の準備中";
+                string wgExe = System.IO.Path.Combine(WgDir, "wireguard.exe");
+                if (!File.Exists(wgExe)) { Status = "WireGuard が入っていません"; Log("WireGuard が見つかりません。wireguard.com から入れてください"); return; }
+
+                DisconnectNordApp();
+
+                string key = Util.Unprotect(S.KeyEnc);
+                if (key == "")
+                {
+                    string token = Util.Unprotect(S.TokenEnc);
+                    if (token == "") { Status = "アクセストークンが未設定です"; Log("設定のタブで NordVPN のアクセストークンを入れてください"); return; }
+                    try
+                    {
+                        string json = Util.HttpGet("https://api.nordvpn.com/v1/users/services/credentials", "token", token);
+                        var d = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
+                        object k; d.TryGetValue("nordlynx_private_key", out k);
+                        key = k as string ?? "";
+                    }
+                    catch (Exception e) { Status = "鍵の取得に失敗"; Log("NordVPN から鍵を取れませんでした: " + e.Message); return; }
+                    if (key == "") { Status = "鍵の取得に失敗"; Log("NordVPN の応答に鍵がありませんでした"); return; }
+                    S.KeyEnc = Util.Protect(key); S.Save();
+                    Log("NordVPN から NordLynx の鍵を受け取りました");
+                }
+
+                RemoveTunnelService(wgExe);   // 前回の残りがあれば消す (トンネルが残るとネットが止まるため)
+
+                if (!PickServer() && string.IsNullOrEmpty(S.ServerIp)) { Status = "サーバーが決まりません"; return; }
+
+                string conf = System.IO.Path.Combine(Util.DataDir, TunnelName + ".conf");
+                File.WriteAllText(conf,
+                    "[Interface]\r\nPrivateKey = " + key + "\r\nAddress = 10.5.0.2/32\r\nDNS = 103.86.96.100, 103.86.99.100\r\nMTU = 1380\r\n\r\n" +
+                    "[Peer]\r\nPublicKey = " + S.ServerKey + "\r\nAllowedIPs = 0.0.0.0/1, 128.0.0.0/1\r\nEndpoint = 127.0.0.1:" + Relay.LocalPort + "\r\nPersistentKeepalive = 15\r\n",
+                    new UTF8Encoding(false));
+
+                relay = new Relay(this);
+                try { relay.Start(S.ServerIp); }
+                catch (Exception e) { Status = "中継役を起動できません"; Log("中継役を起動できませんでした: " + e.Message); relay = null; return; }
+                lock (lk) { Path = PathKind.Starlink; smartSince = -1; }
+
+                // NordVPN のアプリの NordLynx アダプターに同じ 10.5.0.2 が残っていると、トンネルに IP を付けられない
+                Util.Run("powershell.exe", "-NoProfile -Command \"Get-NetIPAddress -IPAddress 10.5.0.2 -ErrorAction SilentlyContinue | Where-Object InterfaceAlias -ne '" + TunnelName + "' | Remove-NetIPAddress -Confirm:$false\"");
+
+                var r = Util.Run(wgExe, "/installtunnelservice \"" + conf + "\"");
+                if (r.Exit != 0) { Status = "VPN を起動できません"; Log("WireGuard のトンネルを起動できませんでした: " + r.Out.Trim()); LogWgTail(wgExe); StopRelay(); return; }
+                if (!WaitService(true, 15000)) { Status = "VPN を起動できません"; Log("トンネルが動き出しませんでした"); LogWgTail(wgExe); RemoveTunnelService(wgExe); StopRelay(); return; }
+                // PC の起動時にトンネルだけが先に立ち上がると、中継役がいないのでネットが止まる。開始は回線ガードだけがする。
+                Util.Run("sc.exe", "config \"WireGuardTunnel$" + TunnelName + "\" start= demand");
+                Thread.Sleep(1500);
+                if (!ServiceExists()) { Status = "VPN を起動できません"; Log("トンネルがすぐ止まりました"); LogWgTail(wgExe); StopRelay(); return; }
+
+                Running = true;
+                Status = "動作中";
+                Log(string.Format("VPN 開始: {0}（{1}）、上りは {2}", S.ServerHost, S.ServerCountry,
+                    S.Mode == "dup" ? "Starlink と Smart の両方" : S.Mode == "smart" ? "Smart だけ" : "Starlink だけ"));
+            }
+            catch (Exception e) { Status = "エラー"; Log("開始のエラー: " + e.Message); }
+            finally { Busy = false; }
+        }
+
+        // WireGuard の記録から、このトンネルの最後の数行を回線ガードの記録に写す
+        void LogWgTail(string wgExe)
+        {
+            var r = Util.Run(wgExe, "/dumplog");
+            var lines = r.Out.Split('\n').Select(l => l.Trim()).Where(l => l.Contains("[" + TunnelName + "]")).ToList();
+            foreach (var l in lines.Skip(Math.Max(0, lines.Count - 6))) Log("WireGuard: " + l.Substring(Math.Max(0, l.IndexOf("] [") + 2)));
+        }
+
+        void StopRelay()
+        {
+            var r = relay;
+            if (r == null) return;
+            smartBytesBase += Interlocked.Read(ref r.BytesSmartUp) + Interlocked.Read(ref r.BytesSmartDown);
+            S.SmartBytesTotal = smartBytesBase;
+            r.Stop();
+            relay = null;
+        }
+
+        public void StopVpn()
+        {
+            if (Busy) return;
+            Busy = true;
+            try
+            {
+                bool was = Running;
+                Running = false;
+                RemoveTunnelService(System.IO.Path.Combine(WgDir, "wireguard.exe"));
+                StopRelay();
+                lock (lk)
+                {
+                    if (smartSince >= 0) { S.SmartMsTotal += Now - smartSince; smartSince = -1; }
+                    Path = PathKind.Starlink;
+                }
+                S.Save();
+                Status = "停止中";
+                if (was) Log("VPN を止めました");
+            }
+            finally { Busy = false; }
+        }
+
+        public void LoadTotals() { smartBytesBase = S.SmartBytesTotal; }
+
+        public void Shutdown()
+        {
+            StopVpn();
+            alive = false;
+            RemoveProbeRoutes();
+        }
+
+        // 異常終了のときの後始末 (トンネルだけでも必ず外す)
+        public void EmergencyCleanup()
+        {
+            try { Util.Run(System.IO.Path.Combine(WgDir, "wireguard.exe"), "/uninstalltunnelservice " + TunnelName); } catch { }
+        }
+
+        void RemoveTunnelService(string wgExe)
+        {
+            if (ServiceExists()) { Util.Run(wgExe, "/uninstalltunnelservice " + TunnelName); WaitService(false, 10000); }
+        }
+
+        static bool ServiceExists()
+        {
+            return ServiceController.GetServices().Any(s => s.ServiceName == "WireGuardTunnel$" + TunnelName);
+        }
+
+        static bool WaitService(bool running, int ms)
+        {
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < ms)
+            {
+                try
+                {
+                    var svc = ServiceController.GetServices().FirstOrDefault(s => s.ServiceName == "WireGuardTunnel$" + TunnelName);
+                    if (running && svc != null && svc.Status == ServiceControllerStatus.Running) return true;
+                    if (!running && svc == null) return true;
+                }
+                catch { }
+                Thread.Sleep(300);
+            }
+            return false;
+        }
+
+        // 国の名前から、負荷の低い WireGuard のサーバーを 1 台選ぶ。失敗したら前回のサーバーを使う。
+        bool PickServer()
+        {
+            try
+            {
+                var js = new JavaScriptSerializer { MaxJsonLength = 64 * 1024 * 1024 };
+                var countries = js.Deserialize<object[]>(Util.HttpGet("https://api.nordvpn.com/v1/servers/countries", null, null));
+                int cid = -1;
+                foreach (Dictionary<string, object> c in countries)
+                    if (string.Equals(c["name"] as string, S.Country, StringComparison.OrdinalIgnoreCase)) cid = Convert.ToInt32(c["id"]);
+                if (cid < 0) { Log("国が見つかりません: " + S.Country); return false; }
+                string url = "https://api.nordvpn.com/v1/servers/recommendations?filters%5Bcountry_id%5D=" + cid +
+                             "&filters%5Bservers_technologies%5D%5Bidentifier%5D=wireguard_udp&limit=1";
+                var list = js.Deserialize<object[]>(Util.HttpGet(url, null, null));
+                if (list.Length == 0) { Log("サーバーの候補がありません"); return false; }
+                var sv = (Dictionary<string, object>)list[0];
+                string pub = null;
+                foreach (Dictionary<string, object> t in (object[])sv["technologies"])
+                {
+                    if ((t["identifier"] as string) != "wireguard_udp") continue;
+                    foreach (Dictionary<string, object> m in (object[])t["metadata"])
+                        if ((m["name"] as string) == "public_key") pub = m["value"] as string;
+                }
+                if (string.IsNullOrEmpty(pub)) { Log("サーバーの公開鍵がありません"); return false; }
+                S.ServerHost = sv["hostname"] as string;
+                S.ServerIp = sv["station"] as string;
+                S.ServerKey = pub;
+                S.ServerCountry = S.Country;
+                S.Save();
+                return true;
+            }
+            catch (Exception e)
+            {
+                Log("サーバーの取得に失敗、前回のサーバーを使います: " + e.Message);
+                return false;
+            }
+        }
+
+        // NordVPN のアプリがつないでいると二重になるので切る
+        static bool NordUp()
+        {
+            return NetworkInterface.GetAllNetworkInterfaces().Any(n =>
+                n.OperationalStatus == OperationalStatus.Up &&
+                (n.Name.IndexOf("Nord", StringComparison.OrdinalIgnoreCase) >= 0 || n.Description.IndexOf("NordVPN", StringComparison.OrdinalIgnoreCase) >= 0 || n.Description.IndexOf("NordLynx", StringComparison.OrdinalIgnoreCase) >= 0));
+        }
+
+        void DisconnectNordApp()
+        {
+            string nord = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "NordVPN", "NordVPN.exe");
+            if (!File.Exists(nord) || !NordUp()) return;
+            Log("NordVPN のアプリの接続を切ります（二重につながないため）");
+            try { Process.Start(nord, "-d"); } catch { }
+            for (int i = 0; i < 20 && NordUp(); i++) Thread.Sleep(500);
+        }
+
+        // ------------------------------------------------ 自動起動 (タスク スケジューラー、管理者で、UAC なし)
+        public static bool SetAutoStart(bool on, out string err)
+        {
+            err = "";
+            if (!on)
+            {
+                Util.Run("schtasks.exe", "/Delete /TN " + Program.TaskName + " /F");
+                return true;
+            }
+            string user = WindowsIdentity.GetCurrent().Name;
+            string exe = Application.ExecutablePath;
+            string xml =
+                "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n" +
+                "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n" +
+                " <RegistrationInfo><Description>回線ガードを管理者で起動する</Description></RegistrationInfo>\r\n" +
+                " <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>" + Esc(user) + "</UserId></LogonTrigger></Triggers>\r\n" +
+                " <Principals><Principal id=\"Author\"><UserId>" + Esc(user) + "</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>\r\n" +
+                " <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>" +
+                "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><AllowHardTerminate>true</AllowHardTerminate>" +
+                "<StartWhenAvailable>true</StartWhenAvailable><Priority>5</Priority></Settings>\r\n" +
+                " <Actions Context=\"Author\"><Exec><Command>" + Esc(exe) + "</Command><Arguments>--tray</Arguments></Exec></Actions>\r\n" +
+                "</Task>\r\n";
+            string tmp = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "LineGuardTask.xml");
+            File.WriteAllText(tmp, xml, Encoding.Unicode);
+            var r = Util.Run("schtasks.exe", "/Create /TN " + Program.TaskName + " /XML \"" + tmp + "\" /F");
+            try { File.Delete(tmp); } catch { }
+            if (r.Exit != 0) { err = r.Out.Trim(); return false; }
+            return true;
+        }
+
+        static string Esc(string s) { return System.Security.SecurityElement.Escape(s); }
+    }
+
+    // ---------------------------------------------------------------- 速度のグラフ（直近 60 秒の下り）
+    class RateGraph : Panel
+    {
+        const int N = 120;
+        readonly double[] a = new double[N], b = new double[N], c = new double[N];
+        int head = 0;
+        public RateGraph() { DoubleBuffered = true; BackColor = Color.White; BorderStyle = BorderStyle.FixedSingle; }
+        public void Push(double wifi, double eth, double vpn)
+        {
+            a[head] = wifi; b[head] = eth; c[head] = vpn; head = (head + 1) % N; Invalidate();
+        }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            double max = 1;
+            for (int i = 0; i < N; i++) max = Math.Max(max, Math.Max(a[i], Math.Max(b[i], c[i])));
+            max = Math.Ceiling(max / 5) * 5;
+            float w = ClientSize.Width, h = ClientSize.Height - 4;
+            Draw(g, b, Color.FromArgb(239, 108, 0), w, h, max);
+            Draw(g, a, Color.FromArgb(30, 136, 229), w, h, max);
+            using (var pen = new Pen(Color.FromArgb(90, 90, 90), 1f) { DashStyle = System.Drawing.Drawing2D.DashStyle.Dash }) DrawPen(g, c, pen, w, h, max);
+            using (var f = new Font("Yu Gothic UI", 8f))
+            {
+                g.DrawString(max + " Mbps", f, Brushes.DimGray, 4, 2);
+                string legend = "青 無線　橙 有線　点線 VPN の中（下り・60 秒）";
+                g.DrawString(legend, f, Brushes.DimGray, w - g.MeasureString(legend, f).Width - 4, 2);
+            }
+        }
+        void Draw(Graphics g, double[] d, Color col, float w, float h, double max) { using (var pen = new Pen(col, 2f)) DrawPen(g, d, pen, w, h, max); }
+        void DrawPen(Graphics g, double[] d, Pen pen, float w, float h, double max)
+        {
+            var pts = new PointF[N];
+            for (int i = 0; i < N; i++)
+            {
+                double v = d[(head + i) % N];
+                pts[i] = new PointF(w * i / (N - 1), (float)(h - 2 - (h - 18) * v / max));
+            }
+            g.DrawLines(pen, pts);
+        }
+    }
+
+    // ---------------------------------------------------------------- 画面
+    class MainForm : Form
+    {
+        readonly Engine eng;
+        readonly NotifyIcon tray = new NotifyIcon();
+        readonly EventWaitHandle showEv;
+        bool reallyExit = false;
+        bool showAtStart;
+
+        Label lblPath, lblPathSub, lblStar, lblSmart, lblVpn, lblUse, lblStatus, lblRateWifi, lblRateEth, lblRateVpn;
+        RateGraph graph;
+        readonly Dictionary<string, long[]> prevBytes = new Dictionary<string, long[]>();
+        long prevRateT = -1;
+        Button btnStart, btnStop;
+        RadioButton rbAuto, rbStar, rbSmart;
+        CheckBox cbAutoStart, cbAutoVpn;
+        TextBox tbToken; ComboBox cbCountry; NumericUpDown nuFail, nuRecover;
+        ListBox lbLog;
+        readonly Icon icoStar, icoSmart, icoOff;
+        readonly System.Windows.Forms.Timer ui = new System.Windows.Forms.Timer();
+
+        static readonly Color CStar = Color.FromArgb(30, 136, 229);
+        static readonly Color CSmart = Color.FromArgb(239, 108, 0);
+        static readonly Color COff = Color.FromArgb(120, 120, 120);
+
+        public MainForm(bool show, EventWaitHandle ev)
+        {
+            showAtStart = show; showEv = ev;
+            Util.EnsureDataDir();
+            eng = new Engine(Settings.Load());
+            eng.LoadTotals();
+            Application.ThreadException += (s, e) => { eng.Log("想定外のエラー: " + e.Exception.Message); };
+            AppDomain.CurrentDomain.UnhandledException += (s, e) => { eng.EmergencyCleanup(); };
+
+            Text = Program.AppTitle;
+            Font = new Font("Yu Gothic UI", 10f);
+            FormBorderStyle = FormBorderStyle.FixedSingle; MaximizeBox = false;
+            ClientSize = new Size(560, 790);
+            StartPosition = FormStartPosition.CenterScreen;
+
+            icoStar = MakeIcon(CStar); icoSmart = MakeIcon(CSmart); icoOff = MakeIcon(COff);
+            Icon = icoOff;
+
+            var tabs = new TabControl { Dock = DockStyle.Fill };
+            var tState = new TabPage("状態"); var tSet = new TabPage("設定"); var tLog = new TabPage("記録");
+            tabs.TabPages.AddRange(new[] { tState, tSet, tLog });
+            Controls.Add(tabs);
+
+            // 状態
+            int y = 16;
+            tState.Controls.Add(new Label { Text = "いまの出口", Left = 20, Top = y, AutoSize = true, ForeColor = Color.DimGray });
+            y += 24;
+            lblPath = new Label { Left = 18, Top = y, AutoSize = true, Font = new Font("Yu Gothic UI", 26f) };
+            tState.Controls.Add(lblPath);
+            y += 52;
+            lblPathSub = new Label { Left = 20, Top = y, Width = 500, Height = 22, ForeColor = Color.DimGray };
+            tState.Controls.Add(lblPathSub);
+            y += 36;
+            lblStar = Row(tState, "Starlink（無線）", ref y);
+            lblSmart = Row(tState, "Smart（有線）", ref y);
+            lblVpn = Row(tState, "VPN", ref y);
+            lblUse = Row(tState, "Smart を使った分", ref y);
+            y += 6;
+            tState.Controls.Add(new Label { Text = "いまの通信速度（↓下り ↑上り）", Left = 20, Top = y, AutoSize = true, ForeColor = Color.DimGray });
+            y += 26;
+            lblRateWifi = Row(tState, "無線（Starlink）", ref y);
+            lblRateEth = Row(tState, "有線（VD も含む）", ref y);
+            lblRateVpn = Row(tState, "VPN の中", ref y);
+            graph = new RateGraph { Left = 20, Top = y, Width = 510, Height = 90 };
+            tState.Controls.Add(graph);
+            y += 100;
+            btnStart = new Button { Text = "VPN を開始", Left = 20, Top = y, Width = 150, Height = 36 };
+            btnStop = new Button { Text = "VPN を止める", Left = 180, Top = y, Width = 150, Height = 36 };
+            btnStart.Click += (s, e) => StartAsync();
+            btnStop.Click += (s, e) => new Thread(() => eng.StopVpn()) { IsBackground = true }.Start();
+            tState.Controls.Add(btnStart); tState.Controls.Add(btnStop);
+            y += 52;
+            tState.Controls.Add(new Label { Text = "出口の選び方", Left = 20, Top = y, AutoSize = true, ForeColor = Color.DimGray });
+            y += 26;
+            rbAuto = new RadioButton { Text = "両方に送る（途切れない）", Left = 20, Top = y, AutoSize = true };
+            y += 28;
+            rbStar = new RadioButton { Text = "Starlink だけ", Left = 20, Top = y, AutoSize = true };
+            rbSmart = new RadioButton { Text = "Smart だけ", Left = 180, Top = y, AutoSize = true };
+            tState.Controls.AddRange(new Control[] { rbAuto, rbStar, rbSmart });
+            if (eng.S.Mode == "starlink") rbStar.Checked = true; else if (eng.S.Mode == "smart") rbSmart.Checked = true; else rbAuto.Checked = true;
+            EventHandler modeCh = (s, e) =>
+            {
+                var rb = (RadioButton)s; if (!rb.Checked) return;
+                eng.S.Mode = rbStar.Checked ? "starlink" : rbSmart.Checked ? "smart" : "dup"; eng.S.Save();
+                eng.Log("出口の選び方: " + rb.Text);
+            };
+            rbAuto.CheckedChanged += modeCh; rbStar.CheckedChanged += modeCh; rbSmart.CheckedChanged += modeCh;
+            y += 40;
+            lblStatus = new Label { Left = 20, Top = y, Width = 510, Height = 44, ForeColor = Color.DimGray };
+            tState.Controls.Add(lblStatus);
+
+            // 設定
+            y = 16;
+            tSet.Controls.Add(new Label { Text = "NordVPN のアクセストークン（最初の 1 回だけ。鍵を受け取ったら使いません）", Left = 20, Top = y, Width = 510, Height = 22 });
+            y += 26;
+            tbToken = new TextBox { Left = 20, Top = y, Width = 390, UseSystemPasswordChar = true };
+            var btnTok = new Button { Text = "保存", Left = 420, Top = y - 2, Width = 100, Height = 30 };
+            btnTok.Click += (s, e) =>
+            {
+                string t = tbToken.Text.Trim(); if (t == "") return;
+                eng.S.TokenEnc = Util.Protect(t); eng.S.KeyEnc = ""; eng.S.Save(); tbToken.Text = "";
+                eng.Log("アクセストークンを保存しました（暗号化して保存）");
+                MessageBox.Show(this, "保存しました。", Program.AppTitle);
+            };
+            tSet.Controls.Add(tbToken); tSet.Controls.Add(btnTok);
+            y += 44;
+            tSet.Controls.Add(new Label { Text = "VPN の国", Left = 20, Top = y + 4, AutoSize = true });
+            cbCountry = new ComboBox { Left = 120, Top = y, Width = 200, DropDownStyle = ComboBoxStyle.DropDown };
+            cbCountry.Items.AddRange(new object[] { "Japan", "Singapore", "Hong Kong", "Taiwan", "South Korea", "Philippines", "United States" });
+            cbCountry.Text = eng.S.Country;
+            cbCountry.TextChanged += (s, e) => { eng.S.Country = cbCountry.Text.Trim(); eng.S.Save(); };
+            tSet.Controls.Add(cbCountry);
+            y += 44;
+            tSet.Controls.Add(new Label { Text = "Starlink が何ミリ秒途切れたら Smart を待たせずに送るか", Left = 20, Top = y + 4, AutoSize = true });
+            nuFail = new NumericUpDown { Left = 400, Top = y, Width = 110, Minimum = 400, Maximum = 10000, Increment = 100, Value = Clamp(eng.S.FailMs, 400, 10000) };
+            nuFail.ValueChanged += (s, e) => { eng.S.FailMs = (int)nuFail.Value; eng.S.Save(); };
+            tSet.Controls.Add(nuFail);
+            y += 40;
+            tSet.Controls.Add(new Label { Text = "Smart の写しを遅らせる時間（ミリ秒、下りを Starlink に寄せる）", Left = 20, Top = y + 4, AutoSize = true });
+            nuRecover = new NumericUpDown { Left = 400, Top = y + 26, Width = 110, Minimum = 0, Maximum = 500, Increment = 10, Value = Clamp(eng.S.SmartDelayMs, 0, 500) };
+            nuRecover.ValueChanged += (s, e) => { eng.S.SmartDelayMs = (int)nuRecover.Value; eng.S.Save(); };
+            y += 26;
+            tSet.Controls.Add(nuRecover);
+            y += 48;
+            cbAutoStart = new CheckBox { Text = "Windows の起動時に自動で立ち上げる", Left = 20, Top = y, AutoSize = true, Checked = eng.S.AutoStart };
+            y += 30;
+            cbAutoVpn = new CheckBox { Text = "立ち上げたら VPN を自動で開始する", Left = 20, Top = y, AutoSize = true, Checked = eng.S.AutoVpn };
+            cbAutoStart.CheckedChanged += (s, e) =>
+            {
+                string err;
+                if (!Engine.SetAutoStart(cbAutoStart.Checked, out err)) { MessageBox.Show(this, "自動起動を設定できませんでした: " + err, Program.AppTitle); return; }
+                eng.S.AutoStart = cbAutoStart.Checked; eng.S.Save();
+                eng.Log(cbAutoStart.Checked ? "自動起動を有効にしました" : "自動起動を無効にしました");
+            };
+            cbAutoVpn.CheckedChanged += (s, e) => { eng.S.AutoVpn = cbAutoVpn.Checked; eng.S.Save(); };
+            tSet.Controls.Add(cbAutoStart); tSet.Controls.Add(cbAutoVpn);
+            y += 44;
+            tSet.Controls.Add(new Label { Text = string.Format("回線: 無線 {0} ／ 有線 {1} ／ ルーター {2}\r\n設定と記録の場所: {3}", eng.S.WifiName, eng.S.EthName, eng.S.Gateway, Util.DataDir),
+                Left = 20, Top = y, Width = 510, Height = 60, ForeColor = Color.DimGray });
+
+            // 記録
+            lbLog = new ListBox { Dock = DockStyle.Fill, IntegralHeight = false, HorizontalScrollbar = true };
+            tLog.Controls.Add(lbLog);
+            try
+            {
+                string lp = Path.Combine(Util.DataDir, "log.txt");
+                if (File.Exists(lp)) foreach (var l in File.ReadAllLines(lp, Encoding.UTF8).Reverse().Take(300)) lbLog.Items.Add(l);
+            }
+            catch { }
+            eng.OnLog += line => { try { BeginInvoke(new Action(() => { lbLog.Items.Insert(0, line); while (lbLog.Items.Count > 1000) lbLog.Items.RemoveAt(lbLog.Items.Count - 1); })); } catch { } };
+
+            // トレイ
+            tray.Icon = icoOff; tray.Text = Program.AppTitle; tray.Visible = true;
+            var menu = new ContextMenuStrip();
+            menu.Items.Add("開く", null, (s, e) => ShowMain());
+            menu.Items.Add("VPN を開始", null, (s, e) => StartAsync());
+            menu.Items.Add("VPN を止める", null, (s, e) => new Thread(() => eng.StopVpn()) { IsBackground = true }.Start());
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("終了", null, (s, e) => ExitApp());
+            tray.ContextMenuStrip = menu;
+            tray.DoubleClick += (s, e) => ShowMain();
+
+            new Thread(() => { while (true) { showEv.WaitOne(); try { BeginInvoke(new Action(ShowMain)); } catch { } } }) { IsBackground = true }.Start();
+
+            ui.Interval = 500; ui.Tick += (s, e) => RefreshUi(); ui.Start();
+
+            eng.StartProbes();
+            eng.Log("回線ガードを起動しました");
+
+            if (!eng.S.FirstRunDone)
+            {
+                eng.S.FirstRunDone = true; eng.S.Save();
+                string err;
+                if (eng.S.AutoStart && !Engine.SetAutoStart(true, out err)) eng.Log("自動起動を設定できませんでした: " + err);
+            }
+            else if (eng.S.AutoStart)
+            {
+                string err; Engine.SetAutoStart(true, out err);   // exe を動かしても追従させる
+            }
+
+            if (eng.S.AutoVpn)
+            {
+                // 見張りの数字がそろうまで少し待ってから開始
+                new Thread(() => { Thread.Sleep(2500); eng.StartVpn(); }) { IsBackground = true }.Start();
+            }
+            RefreshUi();
+        }
+
+        static decimal Clamp(int v, int lo, int hi) { return Math.Max(lo, Math.Min(hi, v)); }
+
+        Label Row(Control parent, string title, ref int y)
+        {
+            parent.Controls.Add(new Label { Text = title, Left = 20, Top = y, Width = 150, Height = 24 });
+            var l = new Label { Left = 170, Top = y, Width = 360, Height = 24 };
+            parent.Controls.Add(l);
+            y += 30;
+            return l;
+        }
+
+        void StartAsync() { new Thread(() => eng.StartVpn()) { IsBackground = true }.Start(); }
+
+        protected override void SetVisibleCore(bool value)
+        {
+            if (!showAtStart && !IsHandleCreated) { CreateHandle(); value = false; }
+            base.SetVisibleCore(value);
+        }
+
+        void ShowMain()
+        {
+            showAtStart = true;
+            Show(); WindowState = FormWindowState.Normal; Activate();
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (!reallyExit && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); return; }
+            base.OnFormClosing(e);
+        }
+
+        void ExitApp()
+        {
+            if (eng.Running && MessageBox.Show(this, "終了すると VPN も止まり、Starlink への直結に戻ります。終了しますか？", Program.AppTitle, MessageBoxButtons.YesNo) != DialogResult.Yes) return;
+            reallyExit = true;
+            ui.Stop();
+            try { eng.Shutdown(); } catch { }
+            tray.Visible = false;
+            Application.Exit();
+        }
+
+        static string Ms(long v) { return v < 0 ? "—" : v + " ms"; }
+
+        void RefreshUi()
+        {
+            long now = eng.Now;
+            int loss; long rtt; int cnt;
+
+            bool starOk = eng.StarHealthy(now), smartOk = eng.SmartHealthy(now);
+            eng.Star.Get(out loss, out rtt, out cnt);
+            lblStar.Text = string.Format("{0}　遅延 {1}　損失 {2}%", starOk ? "つながっている" : "途切れている", Ms(rtt), loss);
+            lblStar.ForeColor = starOk ? Color.Black : Color.Firebrick;
+            eng.Smart.Get(out loss, out rtt, out cnt);
+            lblSmart.Text = string.Format("{0}　遅延 {1}　損失 {2}%", smartOk ? "つながっている" : "途切れている", Ms(rtt), loss);
+            lblSmart.ForeColor = smartOk ? Color.Black : Color.Firebrick;
+
+            if (eng.Running)
+            {
+                eng.Vpn.Get(out loss, out rtt, out cnt);
+                string hs = eng.HandshakeAgeSec < 0 ? "確認中" : eng.HandshakeAgeSec + " 秒前";
+                lblVpn.Text = string.Format("{0}　遅延 {1}　損失 {2}%　鍵の交換 {3}", eng.S.ServerHost.Replace(".nordvpn.com", ""), Ms(rtt), loss, hs);
+            }
+            else lblVpn.Text = eng.Busy ? "準備中…" : "止まっています";
+
+            long b = eng.SmartBytesNow();
+            lblUse.Text = string.Format("{0} 回　{1}　約 {2:N1} MB", eng.S.SwitchCountTotal, Dur(eng.SmartMsNow()), b / 1048576.0);
+
+            string pathText; Color c; Icon ico;
+            if (!eng.Running) { pathText = "VPN なし"; c = COff; ico = icoOff; lblPathSub.Text = "ふつうの Starlink 直結です（切り替えは VPN 中だけ）"; }
+            else if (eng.Path == PathKind.Smart) { pathText = "Smart"; c = CSmart; ico = icoSmart; lblPathSub.Text = "下りは Smart から届いています（上りは両方に送っています）"; }
+            else { pathText = "Starlink"; c = CStar; ico = icoStar; lblPathSub.Text = "下りは Starlink から届いています（上りは両方に送っています）"; }
+            if (eng.S.Mode != "dup" && eng.Running) lblPathSub.Text = eng.S.Mode == "smart" ? "Smart だけで送っています" : "Starlink だけで送っています";
+            lblPath.Text = pathText; lblPath.ForeColor = c;
+            if (tray.Icon != ico) { tray.Icon = ico; Icon = ico; }
+            string tip = Program.AppTitle + " - " + pathText;
+            tray.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
+
+            // 通信速度
+            double wd, wu, ed, eu, vd, vu;
+            Rate(eng.S.WifiName, now, out wd, out wu);
+            Rate(eng.S.EthName, now, out ed, out eu);
+            Rate(Engine.TunnelName, now, out vd, out vu);
+            prevRateT = now;
+            lblRateWifi.Text = string.Format("↓ {0:N1} Mbps　↑ {1:N1} Mbps", wd, wu);
+            lblRateEth.Text = string.Format("↓ {0:N1} Mbps　↑ {1:N1} Mbps", ed, eu);
+            lblRateVpn.Text = eng.Running ? string.Format("↓ {0:N1} Mbps　↑ {1:N1} Mbps", vd, vu) : "—";
+            graph.Push(wd, ed, eng.Running ? vd : 0);
+
+            lblStatus.Text = "状態: " + eng.Status;
+            btnStart.Enabled = !eng.Running && !eng.Busy;
+            btnStop.Enabled = eng.Running && !eng.Busy;
+        }
+
+        void Rate(string nic, long now, out double downMbps, out double upMbps)
+        {
+            downMbps = 0; upMbps = 0;
+            var n = Util.FindNic(nic);
+            long rx = 0, tx = 0;
+            if (n != null) { try { var s = n.GetIPStatistics(); rx = s.BytesReceived; tx = s.BytesSent; } catch { } }
+            long[] p;
+            if (prevBytes.TryGetValue(nic, out p) && prevRateT >= 0 && now > prevRateT && rx >= p[0] && tx >= p[1])
+            {
+                double sec = (now - prevRateT) / 1000.0;
+                downMbps = (rx - p[0]) * 8 / sec / 1e6;
+                upMbps = (tx - p[1]) * 8 / sec / 1e6;
+            }
+            prevBytes[nic] = new[] { rx, tx };
+        }
+
+        static string Dur(long ms)
+        {
+            long s = ms / 1000;
+            if (s < 60) return s + " 秒";
+            if (s < 3600) return (s / 60) + " 分 " + (s % 60) + " 秒";
+            return (s / 3600) + " 時間 " + (s % 3600 / 60) + " 分";
+        }
+
+        static Icon MakeIcon(Color c)
+        {
+            var bmp = new Bitmap(32, 32);
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                g.Clear(Color.Transparent);
+                using (var br = new SolidBrush(c)) g.FillEllipse(br, 3, 3, 26, 26);
+                using (var pen = new Pen(Color.White, 3f))
+                {
+                    g.DrawArc(pen, 9, 10, 14, 14, 200, 140);
+                    g.DrawArc(pen, 13, 15, 6, 6, 200, 140);
+                }
+            }
+            return Icon.FromHandle(bmp.GetHicon());
+        }
+    }
+}

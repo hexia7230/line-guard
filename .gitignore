@@ -1,0 +1,5 @@
+*.exe
+*.conf
+*.ini
+*.log
+log.txt
