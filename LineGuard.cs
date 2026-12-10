@@ -184,10 +184,11 @@ namespace LineGuard
         public string EthName = "Ethernet";
         public string Gateway = "192.168.1.1";
         public string Country = "Japan";
-        public int FailMs = 1000;
+        public int FailMs = 250;
         public int SmartDelayMs = 80;      // Smart の写しを遅らせる時間。ふだんの下りを Starlink に寄せるため
         public bool AutoVpn = true;
         public bool AutoStart = true;
+        public bool Hotspot = true;       // VPN の開始に合わせて Windows のモバイル ホットスポットを出し、携帯も回線ガード経由にする
         public string Mode = "dup";        // dup (両方に送る) / starlink / smart
         public string TokenEnc = "";
         public string KeyEnc = "";
@@ -260,6 +261,20 @@ namespace LineGuard
                 if (ok) LastOk = now;
             }
         }
+        // 直近 30 秒の遅延の遅い側 (95 番目) と最小。数がそろっていなければ -1
+        public void RttSpread(out long p95, out long min)
+        {
+            lock (lk)
+            {
+                var v = new List<long>();
+                foreach (var s in q) if (s.Ok) v.Add(s.Rtt);
+                if (v.Count < 20) { p95 = -1; min = -1; return; }
+                v.Sort();
+                p95 = v[(int)Math.Floor((v.Count - 1) * 0.95)];
+                min = v[0];
+            }
+        }
+
         public void Get(out int lossPct, out long avgRtt, out int count)
         {
             lock (lk)
@@ -410,7 +425,7 @@ namespace LineGuard
                 long now = eng.Now;
                 if (mode != "smart") SendStar(buf, n);
                 if (mode == "starlink") continue;
-                int delay = eng.S.SmartDelayMs;
+                int delay = eng.CurrentDelayMs;
                 if (mode == "smart" || delay <= 0 || !eng.StarHealthy(now))
                 {
                     SendSmart(buf, n);
@@ -465,15 +480,45 @@ namespace LineGuard
         Relay relay;
         public long HandshakeAgeSec = -1;
         public string Status = "停止中";
+        public volatile int CurrentDelayMs = 80;      // Smart の写しを遅らせる時間 (自動で決める。設定の値が下限)
 
         public event Action<string> OnLog;
+
+        // Starlink の遅延のばらつきに合わせて、Smart の写しを遅らせる時間を決める。
+        // Starlink の便が (遅い側でも) Smart の便より先に着くようにして、サーバーが下りの返し先を行き来しないようにする。
+        void DelayLoop()
+        {
+            while (alive)
+            {
+                Thread.Sleep(1000);
+                int min = S.SmartDelayMs;
+                if (min <= 0) { CurrentDelayMs = 0; continue; }
+                long p95, smin, sp95, smmin;
+                Star.RttSpread(out p95, out smin);
+                Smart.RttSpread(out sp95, out smmin);
+                int d = min;
+                if (p95 >= 0 && smmin >= 0) d = (int)Math.Max(min, Math.Min(300, p95 - smmin + 30));
+                CurrentDelayMs = d;
+            }
+        }
 
         public Engine(Settings s) { S = s; if (S.Mode == "auto") S.Mode = "dup"; }
 
         public void Log(string m)
         {
             string line = DateTime.Now.ToString("MM/dd HH:mm:ss") + "  " + m;
-            try { File.AppendAllText(System.IO.Path.Combine(Util.DataDir, "log.txt"), line + Environment.NewLine, Encoding.UTF8); } catch { }
+            try
+            {
+                string lp = System.IO.Path.Combine(Util.DataDir, "log.txt");
+                var fi = new FileInfo(lp);
+                if (fi.Exists && fi.Length > 2 * 1024 * 1024)   // 2MB を超えたら古い分を削る (新しい 1000 行だけ残す)
+                {
+                    var keep = File.ReadAllLines(lp, Encoding.UTF8);
+                    File.WriteAllLines(lp, keep.Skip(Math.Max(0, keep.Length - 1000)).ToArray(), Encoding.UTF8);
+                }
+                File.AppendAllText(lp, line + Environment.NewLine, Encoding.UTF8);
+            }
+            catch { }
             var h = OnLog; if (h != null) h(line);
         }
 
@@ -488,11 +533,12 @@ namespace LineGuard
             AddProbeRoutes();
             // 起動直後は Wi-Fi がまだつながっていないことがあるので、見張りの道を置き直し続ける
             new Thread(() => { while (alive) { Thread.Sleep(10000); try { if (alive) AddProbeRoutes(); } catch { } } }) { IsBackground = true }.Start();
-            foreach (var t in StarProbes) { string tt = t; new Thread(() => ProbeLoop(tt, 200, 600, Star)) { IsBackground = true }.Start(); }
+            foreach (var t in StarProbes) { string tt = t; new Thread(() => FastProbeLoop(tt, 100, 600, Star)) { IsBackground = true }.Start(); }
             new Thread(() => ProbeLoop(SmartProbe, 1000, 1000, Smart)) { IsBackground = true }.Start();
             new Thread(() => ProbeLoop(VpnProbe, 1000, 1500, Vpn)) { IsBackground = true }.Start();
             new Thread(PathLoop) { IsBackground = true }.Start();
             new Thread(HandshakeLoop) { IsBackground = true }.Start();
+            new Thread(DelayLoop) { IsBackground = true }.Start();
         }
 
         void AddProbeRoutes()
@@ -521,6 +567,28 @@ namespace LineGuard
             Util.Run("netsh.exe", string.Format("interface ipv4 delete route {0}/32 {1} {2} store=active", ip, ifIdx, S.Gateway));
         }
 
+        // 返事を待たずに一定の間隔で送り続ける。途切れを短い時間で見つけるため (待つ形だと 1 回の損失で間があく)
+        void FastProbeLoop(string target, int everyMs, int timeoutMs, LineStats st)
+        {
+            var buf = new byte[16];
+            while (alive)
+            {
+                try
+                {
+                    var ping = new Ping();
+                    ping.PingCompleted += (s, e) =>
+                    {
+                        bool ok = e.Error == null && e.Reply != null && e.Reply.Status == IPStatus.Success;
+                        st.Add(Now, ok, ok ? e.Reply.RoundtripTime : 0);
+                        ((Ping)s).Dispose();
+                    };
+                    ping.SendAsync(target, timeoutMs, buf, null);
+                }
+                catch { st.Add(Now, false, 0); }
+                Thread.Sleep(everyMs);
+            }
+        }
+
         void ProbeLoop(string target, int everyMs, int timeoutMs, LineStats st)
         {
             var ping = new Ping();
@@ -544,8 +612,12 @@ namespace LineGuard
         public bool SmartHealthy(long now) { return Smart.LastOk >= 0 && now - Smart.LastOk < 3000; }
 
         // 下りがどちらの回線から届いているかを見て、移ったら記録する
+        const int PathHoldMs = 1500;   // 移った状態がこれだけ続いたときだけ「移った」と数える (行き来するゆれは無視)
+
         void PathLoop()
         {
+            PathKind cand = PathKind.Starlink;
+            long candSince = 0;
             while (alive)
             {
                 Thread.Sleep(100);
@@ -553,9 +625,11 @@ namespace LineGuard
                 if (!Running || r == null) continue;
                 long ls = r.LastDownStar, lm = r.LastDownSmart;
                 if (ls < 0 && lm < 0) continue;
-                PathKind now = lm > ls ? PathKind.Smart : PathKind.Starlink;
-                if (now == Path) continue;
                 long t = Now;
+                PathKind now = lm > ls ? PathKind.Smart : PathKind.Starlink;
+                if (now != cand) { cand = now; candSince = t; }
+                if (cand == Path || t - candSince < PathHoldMs) continue;
+                now = cand;
                 lock (lk)
                 {
                     if (now == PathKind.Smart) { smartSince = t; S.SwitchCountTotal++; }
@@ -658,6 +732,7 @@ namespace LineGuard
                 Status = "動作中";
                 Log(string.Format("VPN 開始: {0}（{1}）、上りは {2}", S.ServerHost, S.ServerCountry,
                     S.Mode == "dup" ? "Starlink と Smart の両方" : S.Mode == "smart" ? "Smart だけ" : "Starlink だけ"));
+                if (S.Hotspot) ApplyHotspot();
             }
             catch (Exception e) { Status = "エラー"; Log("開始のエラー: " + e.Message); }
             finally { Busy = false; }
@@ -669,6 +744,54 @@ namespace LineGuard
             var r = Util.Run(wgExe, "/dumplog");
             var lines = r.Out.Split('\n').Select(l => l.Trim()).Where(l => l.Contains("[" + TunnelName + "]")).ToList();
             foreach (var l in lines.Skip(Math.Max(0, lines.Count - 6))) Log("WireGuard: " + l.Substring(Math.Max(0, l.IndexOf("] [") + 2)));
+        }
+
+        // 携帯をつなぐためのアクセスポイント。Windows のモバイル ホットスポットに回線ガードの接続を配らせる
+        const string HotspotScript = @"
+$ErrorActionPreference = 'Stop'
+try {
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]
+$null = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]
+$p = $null
+for ($i = 0; $i -lt 30 -and -not $p; $i++) {
+  $p = [Windows.Networking.Connectivity.NetworkInformation]::GetConnectionProfiles() | Where-Object { $_.ProfileName -eq 'LineGuard' } | Select-Object -First 1
+  if (-not $p) { Start-Sleep 1 }
+}
+if (-not $p) { 'NG: no LineGuard connection'; exit }
+$m = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager]::CreateFromConnectionProfile($p)
+$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0].MakeGenericMethod([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult])
+function Invoke-Tether($op) { $t = $asTask.Invoke($null, @($op)); $null = $t.Wait(30000); $t.Result.Status }
+if ([string]$m.TetheringOperationalState -ne 'Off') { $null = Invoke-Tether ($m.StopTetheringAsync()) }
+Remove-NetNat -Name LineGuardHotspot -Confirm:$false -ErrorAction SilentlyContinue
+if ($on) {
+  # 携帯への名前解決が返事をしなくなることがあるので、共有のサービスを起動し直してから出す
+  Restart-Service SharedAccess -Force -ErrorAction SilentlyContinue
+  Start-Sleep 3
+  try { [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager]::DisableNoConnectionsTimeout() } catch { }
+  $r = [string](Invoke-Tether ($m.StartTetheringAsync()))
+  if ($r -ne 'Success') { 'NG: ' + $r; exit }
+  New-NetNat -Name LineGuardHotspot -InternalIPInterfaceAddressPrefix 192.168.137.0/24 | Out-Null
+  'OK'
+} else { 'OK' }
+} catch { 'NG: ' + $_.Exception.Message }
+";
+
+        void SetHotspot(bool on)
+        {
+            try
+            {
+                string script = "$on = " + (on ? "$true" : "$false") + "\n" + HotspotScript;
+                var r = Util.Run("powershell.exe", "-NoProfile -NonInteractive -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(script)));
+                if (r.Out.Split('\n').Any(l => l.Trim() == "OK")) Log(on ? "携帯用のアクセスポイントを出しました" : "携帯用のアクセスポイントを止めました");
+                else Log("アクセスポイントの切り替えに失敗しました: " + r.Out.Trim());
+            }
+            catch (Exception e) { Log("アクセスポイントのエラー: " + e.Message); }
+        }
+
+        public void ApplyHotspot()
+        {
+            new Thread(() => { if (Running) SetHotspot(S.Hotspot); }) { IsBackground = true }.Start();
         }
 
         void StopRelay()
@@ -689,6 +812,7 @@ namespace LineGuard
             {
                 bool was = Running;
                 Running = false;
+                if (was && S.Hotspot) SetHotspot(false);
                 RemoveTunnelService(System.IO.Path.Combine(WgDir, "wireguard.exe"));
                 StopRelay();
                 lock (lk)
@@ -994,7 +1118,7 @@ namespace LineGuard
             tSet.Controls.Add(cbCountry);
             y += 44;
             tSet.Controls.Add(new Label { Text = "Starlink が何ミリ秒途切れたら Smart を待たせずに送るか", Left = 20, Top = y + 4, AutoSize = true });
-            nuFail = new NumericUpDown { Left = 400, Top = y, Width = 110, Minimum = 400, Maximum = 10000, Increment = 100, Value = Clamp(eng.S.FailMs, 400, 10000) };
+            nuFail = new NumericUpDown { Left = 400, Top = y, Width = 110, Minimum = 200, Maximum = 10000, Increment = 50, Value = Clamp(eng.S.FailMs, 200, 10000) };
             nuFail.ValueChanged += (s, e) => { eng.S.FailMs = (int)nuFail.Value; eng.S.Save(); };
             tSet.Controls.Add(nuFail);
             y += 40;
@@ -1007,6 +1131,10 @@ namespace LineGuard
             cbAutoStart = new CheckBox { Text = "Windows の起動時に自動で立ち上げる", Left = 20, Top = y, AutoSize = true, Checked = eng.S.AutoStart };
             y += 30;
             cbAutoVpn = new CheckBox { Text = "立ち上げたら VPN を自動で開始する", Left = 20, Top = y, AutoSize = true, Checked = eng.S.AutoVpn };
+            y += 30;
+            var cbHotspot = new CheckBox { Text = "携帯用の Wi-Fi（アクセスポイント）を出す", Left = 20, Top = y, AutoSize = true, Checked = eng.S.Hotspot };
+            cbHotspot.CheckedChanged += (s, e) => { eng.S.Hotspot = cbHotspot.Checked; eng.S.Save(); eng.ApplyHotspot(); };
+            tSet.Controls.Add(cbHotspot);
             cbAutoStart.CheckedChanged += (s, e) =>
             {
                 string err;
@@ -1133,7 +1261,7 @@ namespace LineGuard
             else lblVpn.Text = eng.Busy ? "準備中…" : "止まっています";
 
             long b = eng.SmartBytesNow();
-            lblUse.Text = string.Format("{0} 回　{1}　約 {2:N1} MB", eng.S.SwitchCountTotal, Dur(eng.SmartMsNow()), b / 1048576.0);
+            lblUse.Text = string.Format("{0} 回　{1}　約 {2:N1} MB　写しの遅れ {3} ms", eng.S.SwitchCountTotal, Dur(eng.SmartMsNow()), b / 1048576.0, eng.CurrentDelayMs);
 
             string pathText; Color c; Icon ico;
             if (!eng.Running) { pathText = "VPN なし"; c = COff; ico = icoOff; lblPathSub.Text = "ふつうの Starlink 直結です（切り替えは VPN 中だけ）"; }
