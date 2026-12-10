@@ -185,7 +185,7 @@ namespace LineGuard
         public string Gateway = "192.168.1.1";
         public string Country = "Japan";
         public int FailMs = 250;
-        public int SmartDelayMs = 80;      // Smart の写しを遅らせる時間。ふだんの下りを Starlink に寄せるため
+        public int SmartDelayMs = 500;      // Smart の写しを遅らせる時間。ふだんの下りを Starlink に寄せるため
         public bool AutoVpn = true;
         public bool AutoStart = true;
         public bool Hotspot = true;       // VPN の開始に合わせて Windows のモバイル ホットスポットを出し、携帯も回線ガード経由にする
@@ -332,7 +332,7 @@ namespace LineGuard
             Rebind();
             new Thread(LocalLoop) { IsBackground = true, Priority = ThreadPriority.AboveNormal }.Start();
             new Thread(DelayLoop) { IsBackground = true, Priority = ThreadPriority.AboveNormal }.Start();
-            new Thread(() => { while (on) { Thread.Sleep(2000); try { Rebind(); } catch { } } }) { IsBackground = true }.Start();
+            new Thread(() => { while (on) { Thread.Sleep(2000); try { Unstick(); Rebind(); } catch { } } }) { IsBackground = true }.Start();
         }
 
         public void Stop()
@@ -394,6 +394,23 @@ namespace LineGuard
                     else { LastDownStar = now; Interlocked.Add(ref BytesStarDown, n); }
                 }
             }) { IsBackground = true, Priority = ThreadPriority.AboveNormal }.Start();
+        }
+
+        // Starlink は返事をするのに VPN の下りが戻らないときは、送り口が途中の機器で詰まっている。作り直すと新しい通り道になる
+        const int StuckMs = 15000;
+        long lastUnstick;
+
+        void Unstick()
+        {
+            long now = eng.Now;
+            if (eng.S.Mode != "dup" || sw == null) return;
+            if (LastDownSmart < 0 || now - LastDownSmart > 5000) return;
+            if (now - Math.Max(LastDownStar, 0) < StuckMs || now - lastUnstick < StuckMs) return;
+            if (!eng.StarHealthy(now)) return;
+            lastUnstick = now;
+            eng.Log("Starlink の送り口を作り直します（返事が戻らないため）");
+            try { sw.Close(); } catch { }
+            sw = null; swIp = "";
         }
 
         void SendStar(byte[] p, int n)
