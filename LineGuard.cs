@@ -1189,7 +1189,10 @@ if ($on) {
 
             new Thread(() => { while (true) { showEv.WaitOne(); try { BeginInvoke(new Action(ShowMain)); } catch { } } }) { IsBackground = true }.Start();
 
-            ui.Interval = 500; ui.Tick += (s, e) => RefreshUi(); ui.Start();
+            // 管理者で動くとタスクバーからの「作り直された」の知らせが届かないので受け取れるようにする。
+            // ログオン直後はタスクバーより先に起動してアイコンが出ないことがあるため、タスクバーが現れたら出し直す
+            ChangeWindowMessageFilter(RegisterWindowMessage("TaskbarCreated"), 1);
+            ui.Interval = 500; ui.Tick += (s, e) => { ShowTrayIfTaskbarChanged(); RefreshUi(); }; ui.Start();
 
             eng.StartProbes();
             eng.Log("回線ガードを起動しました");
@@ -1225,6 +1228,19 @@ if ($on) {
         }
 
         void StartAsync() { new Thread(() => eng.StartVpn()) { IsBackground = true }.Start(); }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] static extern uint RegisterWindowMessage(string name);
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool ChangeWindowMessageFilter(uint msg, uint flag);
+        [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] static extern IntPtr FindWindow(string cls, string title);
+        IntPtr taskbar;
+        int trayRetry;
+
+        void ShowTrayIfTaskbarChanged()
+        {
+            IntPtr h = FindWindow("Shell_TrayWnd", null);
+            if (h != taskbar) { taskbar = h; trayRetry = 20; }                       // 10 秒後
+            if (trayRetry > 0 && --trayRetry == 0 && h != IntPtr.Zero) { tray.Visible = false; tray.Visible = true; }
+        }
 
         protected override void SetVisibleCore(bool value)
         {
