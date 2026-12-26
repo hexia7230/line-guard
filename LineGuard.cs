@@ -185,7 +185,7 @@ namespace LineGuard
         public string Gateway = "192.168.1.1";
         public string Country = "Japan";
         public int FailMs = 250;
-        public int SmartDelayMs = 500;      // Smart の写しを遅らせる時間。ふだんの下りを Starlink に寄せるため
+        public int SmartDelayMinMs = 60;    // Smart の写しを遅らせる時間の下限。長いと Starlink で欠けた声の穴埋めが間に合わない
         public bool AutoVpn = true;
         public bool AutoStart = true;
         public bool Hotspot = true;       // VPN の開始に合わせて Windows のモバイル ホットスポットを出し、携帯も回線ガード経由にする
@@ -275,6 +275,17 @@ namespace LineGuard
             }
         }
 
+        // 直近 ms の損失の割合。数がそろっていなければ -1
+        public int RecentLoss(long now, long ms, int need)
+        {
+            lock (lk)
+            {
+                int c = 0, ng = 0;
+                foreach (var s in q) if (now - s.T <= ms) { c++; if (!s.Ok) ng++; }
+                return c < need ? -1 : (int)Math.Round(100.0 * ng / c);
+            }
+        }
+
         public void Get(out int lossPct, out long avgRtt, out int count)
         {
             lock (lk)
@@ -291,10 +302,50 @@ namespace LineGuard
 
     enum PathKind { Starlink, Smart }
 
+    // 写しを少し待たせてから送る列。待つ理由がなくなったら、たまっている分をすぐ送る
+    class DelayLine
+    {
+        readonly Queue<KeyValuePair<long, byte[]>> q = new Queue<KeyValuePair<long, byte[]>>();
+        readonly AutoResetEvent ev = new AutoResetEvent(false);
+        readonly Func<long> clock; readonly Func<long, bool> hold; readonly Action<byte[], int> send;
+        volatile bool on = true;
+
+        public DelayLine(Func<long> clock, Func<long, bool> hold, Action<byte[], int> send)
+        {
+            this.clock = clock; this.hold = hold; this.send = send;
+            new Thread(Loop) { IsBackground = true, Priority = ThreadPriority.AboveNormal }.Start();
+        }
+
+        public void Add(long due, byte[] buf, int n)
+        {
+            var copy = new byte[n]; Buffer.BlockCopy(buf, 0, copy, 0, n);
+            lock (q) q.Enqueue(new KeyValuePair<long, byte[]>(due, copy));
+            ev.Set();
+        }
+
+        public void Stop() { on = false; ev.Set(); }
+
+        void Loop()
+        {
+            while (on)
+            {
+                KeyValuePair<long, byte[]> item;
+                bool has;
+                lock (q) { has = q.Count > 0; item = has ? q.Peek() : default(KeyValuePair<long, byte[]>); }
+                if (!has) { ev.WaitOne(200); continue; }
+                long now = clock();
+                if (item.Key > now && hold(now)) { ev.WaitOne((int)Math.Min(item.Key - now, 50)); continue; }
+                lock (q) q.Dequeue();
+                send(item.Value, item.Value.Length);
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- 中継役
     // WireGuard は 127.0.0.1:51821 へ送る。ここで受けて、同じ通信を Starlink と Smart の両方から VPN サーバーへ送る。
     // サーバーは同じ通信の 2 つ目を捨てる (WireGuard の再送の防止)。下りは先に届いた側の回線へ返ってくる。
     // Smart の写しを少し遅らせるので、ふだんは Starlink が先に届き、下りは Starlink に寄る。
+    // Starlink が弱い (つながっていても欠ける) 間は逆に Starlink の写しを遅らせ、上りも下りも Smart に寄せる。
     class Relay
     {
         public const int LocalPort = 51821;
@@ -305,8 +356,8 @@ namespace LineGuard
         volatile IPEndPoint wgEp;
         IPEndPoint server;
         volatile bool on;
-        readonly Queue<KeyValuePair<long, byte[]>> delayQ = new Queue<KeyValuePair<long, byte[]>>();
-        readonly AutoResetEvent delayEv = new AutoResetEvent(false);
+        const int WeakStarDelayMs = 150;
+        DelayLine smartLine, starLine;
         public long BytesStarUp, BytesStarDown, BytesSmartUp, BytesSmartDown;
         public long LastDownStar = -1, LastDownSmart = -1;
 
@@ -314,7 +365,7 @@ namespace LineGuard
 
         public Relay(Engine e) { eng = e; }
 
-        static Socket NewUdp()
+        public static Socket NewUdp()
         {
             var s = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
             try { s.IOControl(-1744830452, new byte[] { 0, 0, 0, 0 }, null); } catch { }   // ICMP の到達不能で受信が止まらないように
@@ -330,22 +381,24 @@ namespace LineGuard
             loc.Bind(new IPEndPoint(IPAddress.Loopback, LocalPort));
             on = true;
             Rebind();
+            smartLine = new DelayLine(() => eng.Now, t => eng.StarHealthy(t) && !eng.StarWeak, SendSmart);
+            starLine = new DelayLine(() => eng.Now, t => eng.StarWeak && eng.SmartHealthy(t), SendStar);
             new Thread(LocalLoop) { IsBackground = true, Priority = ThreadPriority.AboveNormal }.Start();
-            new Thread(DelayLoop) { IsBackground = true, Priority = ThreadPriority.AboveNormal }.Start();
             new Thread(() => { while (on) { Thread.Sleep(2000); try { Unstick(); Rebind(); } catch { } } }) { IsBackground = true }.Start();
         }
 
         public void Stop()
         {
             on = false;
-            delayEv.Set();
+            if (smartLine != null) smartLine.Stop();
+            if (starLine != null) starLine.Stop();
             try { if (loc != null) loc.Close(); } catch { }
             try { if (sw != null) sw.Close(); } catch { }
             try { if (se != null) se.Close(); } catch { }
             sw = se = null; swIp = seIp = "";
         }
 
-        static string NicIp(string name)
+        public static string NicIp(string name)
         {
             var n = Util.FindNic(name);
             if (n == null || n.OperationalStatus != OperationalStatus.Up) return "";
@@ -404,6 +457,7 @@ namespace LineGuard
         {
             long now = eng.Now;
             if (eng.S.Mode != "dup" || sw == null) return;
+            if (eng.StarWeak) { lastUnstick = now; return; }   // わざと Smart に寄せている間は詰まりではない
             if (LastDownSmart < 0 || now - LastDownSmart > 5000) return;
             if (now - Math.Max(LastDownStar, 0) < StuckMs || now - lastUnstick < StuckMs) return;
             if (!eng.StarHealthy(now)) return;
@@ -440,35 +494,18 @@ namespace LineGuard
                 wgEp = f;
                 string mode = eng.S.Mode;
                 long now = eng.Now;
-                if (mode != "smart") SendStar(buf, n);
-                if (mode == "starlink") continue;
-                int delay = eng.CurrentDelayMs;
-                if (mode == "smart" || delay <= 0 || !eng.StarHealthy(now))
+                if (mode == "smart") { SendSmart(buf, n); continue; }
+                if (mode == "starlink") { SendStar(buf, n); continue; }
+                if (eng.StarWeak)
                 {
                     SendSmart(buf, n);
+                    if (eng.SmartHealthy(now)) starLine.Add(now + WeakStarDelayMs, buf, n); else SendStar(buf, n);
+                    continue;
                 }
-                else
-                {
-                    var copy = new byte[n]; Buffer.BlockCopy(buf, 0, copy, 0, n);
-                    lock (delayQ) delayQ.Enqueue(new KeyValuePair<long, byte[]>(now + delay, copy));
-                    delayEv.Set();
-                }
-            }
-        }
-
-        void DelayLoop()
-        {
-            while (on)
-            {
-                KeyValuePair<long, byte[]> item;
-                bool has;
-                lock (delayQ) { has = delayQ.Count > 0; item = has ? delayQ.Peek() : default(KeyValuePair<long, byte[]>); }
-                if (!has) { delayEv.WaitOne(200); continue; }
-                long now = eng.Now;
-                // Starlink が途切れたら、待たせている写しをすぐ送る
-                if (item.Key > now && eng.StarHealthy(now)) { delayEv.WaitOne((int)Math.Min(item.Key - now, 50)); continue; }
-                lock (delayQ) delayQ.Dequeue();
-                SendSmart(item.Value, item.Value.Length);
+                SendStar(buf, n);
+                int delay = eng.CurrentDelayMs;
+                if (delay <= 0 || !eng.StarHealthy(now)) SendSmart(buf, n);
+                else smartLine.Add(now + delay, buf, n);
             }
         }
     }
@@ -499,6 +536,33 @@ namespace LineGuard
         public string Status = "停止中";
         public volatile int CurrentDelayMs = 80;      // Smart の写しを遅らせる時間 (自動で決める。設定の値が下限)
 
+        public volatile bool StarWeak = false;        // Starlink がつながっていても欠けている
+        long weakOkSince = -1;
+
+        // 欠けの割合は UDP で測る。Starlink では ping だけが 1 割ほど捨てられ、本物の通信は欠けていないことがあるため (12/26 実測)
+        // 宛先ごとに数えて少ない方をとる。片方の宛先が返事を絞っても、回線のせいにしないため
+        public readonly LineStats[] StarUdp = { new LineStats(), new LineStats() };
+        public int StarLoss(long now, long ms, int need)
+        {
+            int a = StarUdp[0].RecentLoss(now, ms, need), b = StarUdp[1].RecentLoss(now, ms, need);
+            return a < 0 || b < 0 ? -1 : Math.Min(a, b);
+        }
+
+        // 5 秒で 10% 以上欠けたら弱い、5% 以下が 5 秒続いたら回復。境目で行き来しないように差をつける
+        public void UpdateWeak(long now)
+        {
+            int loss = StarLoss(now, 5000, 15);
+            if (loss < 0) return;
+            if (!StarWeak)
+            {
+                if (loss >= 10 && SmartHealthy(now)) { StarWeak = true; weakOkSince = -1; Log("Starlink が弱いので Smart に寄せます（損失 " + loss + "%）"); }
+                return;
+            }
+            if (loss > 5) { weakOkSince = -1; return; }
+            if (weakOkSince < 0) weakOkSince = now;
+            if (now - weakOkSince >= 5000) { StarWeak = false; Log("Starlink が安定したので戻します"); }
+        }
+
         public event Action<string> OnLog;
 
         // Starlink の遅延のばらつきに合わせて、Smart の写しを遅らせる時間を決める。
@@ -508,7 +572,7 @@ namespace LineGuard
             while (alive)
             {
                 Thread.Sleep(1000);
-                int min = S.SmartDelayMs;
+                int min = S.SmartDelayMinMs;
                 if (min <= 0) { CurrentDelayMs = 0; continue; }
                 long p95, smin, sp95, smmin;
                 Star.RttSpread(out p95, out smin);
@@ -542,20 +606,36 @@ namespace LineGuard
         public void StartProbes()
         {
             // 前回の残りのトンネルがあると、中継役なしでネットが止まるので先に外す
-            if (ServiceExists())
+            if (ServiceExists() && !TryAdopt())
             {
                 Log("前回のトンネルが残っていたので外しました");
                 RemoveTunnelService(System.IO.Path.Combine(WgDir, "wireguard.exe"));
             }
             AddProbeRoutes();
+            UpdateNics();
+            new Thread(() => { while (alive) { Thread.Sleep(500); try { if (alive) UpdateNics(); } catch { } } }) { IsBackground = true }.Start();
             // 起動直後は Wi-Fi がまだつながっていないことがあるので、見張りの道を置き直し続ける
             new Thread(() => { while (alive) { Thread.Sleep(10000); try { if (alive) AddProbeRoutes(); } catch { } } }) { IsBackground = true }.Start();
             foreach (var t in StarProbes) { string tt = t; new Thread(() => FastProbeLoop(tt, 100, 600, Star)) { IsBackground = true }.Start(); }
+            for (int i = 0; i < StarProbes.Length; i++) { int k = i; new Thread(() => UdpProbeLoop(StarProbes[k], 53, 200, 600, StarUdp[k])) { IsBackground = true }.Start(); }
             new Thread(() => ProbeLoop(SmartProbe, 1000, 1000, Smart)) { IsBackground = true }.Start();
             new Thread(() => ProbeLoop(VpnProbe, 1000, 1500, Vpn)) { IsBackground = true }.Start();
             new Thread(PathLoop) { IsBackground = true }.Start();
             new Thread(HandshakeLoop) { IsBackground = true }.Start();
             new Thread(DelayLoop) { IsBackground = true }.Start();
+            new Thread(() => { while (alive) { Thread.Sleep(200); UpdateWeak(Now); } }) { IsBackground = true }.Start();
+        }
+
+        // 入れ替えや異常終了のあとでトンネルが生きていれば、切らずに中継役だけ引き継ぐ (通信が途切れる時間を短くするため)
+        bool TryAdopt()
+        {
+            if (!S.AutoVpn || string.IsNullOrEmpty(S.ServerIp) || !WaitService(true, 500)) return false;
+            var r = new Relay(this);
+            try { r.Start(S.ServerIp); }
+            catch (Exception e) { r.Stop(); Log("トンネルを引き継げませんでした: " + e.Message); return false; }
+            relay = r; Running = true; Status = "動作中";
+            Log("動いているトンネルを引き継ぎました: " + S.ServerHost);
+            return true;
         }
 
         void AddProbeRoutes()
@@ -584,12 +664,23 @@ namespace LineGuard
             Util.Run("netsh.exe", string.Format("interface ipv4 delete route {0}/32 {1} {2} store=active", ip, ifIdx, S.Gateway));
         }
 
+        // 回線が切れていると見張りの道も消え、確認が VPN の中を通って「元気」に見えてしまう。切れている間は送らずに失敗と数える
+        volatile bool starUp = false, smartUp = false;
+
+        void UpdateNics()
+        {
+            bool w = Relay.NicIp(S.WifiName) != "", e = Relay.NicIp(S.EthName) != "";
+            if ((w && !starUp) || (e && !smartUp)) AddProbeRoutes();   // 道を置いてから見張りを再開する
+            starUp = w; smartUp = e;
+        }
+
         // 返事を待たずに一定の間隔で送り続ける。途切れを短い時間で見つけるため (待つ形だと 1 回の損失で間があく)
         void FastProbeLoop(string target, int everyMs, int timeoutMs, LineStats st)
         {
             var buf = new byte[16];
             while (alive)
             {
+                if (!starUp) { st.Add(Now, false, 0); Thread.Sleep(everyMs); continue; }
                 try
                 {
                     var ping = new Ping();
@@ -606,6 +697,44 @@ namespace LineGuard
             }
         }
 
+        // DNS の問い合わせを Wi-Fi の口から送り、返ってこない割合を数える
+        void UdpProbeLoop(string target, int port, int everyMs, int timeoutMs, LineStats st)
+        {
+            var pending = new Dictionary<int, long>();
+            var buf = new byte[2048];
+            Socket s = null; string bound = ""; int id = 0;
+            while (alive)
+            {
+                long now = Now;
+                string ip = starUp ? Relay.NicIp(S.WifiName) : "";
+                if (ip != bound || (s == null && ip != ""))
+                {
+                    if (s != null) s.Close();
+                    s = null; bound = ip; pending.Clear();
+                    if (ip != "") try { var n = Relay.NewUdp(); n.Bind(new IPEndPoint(IPAddress.Parse(ip), 0)); n.Connect(IPAddress.Parse(target), port); s = n; } catch { }
+                }
+                if (s == null) { st.Add(now, false, 0); Thread.Sleep(everyMs); continue; }
+                id = (id + 1) & 0xffff;
+                var q = new byte[] { (byte)(id >> 8), (byte)id, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 6, 103, 111, 111, 103, 108, 101, 3, 99, 111, 109, 0, 0, 1, 0, 1 };
+                pending[id] = now;
+                try { s.Send(q); } catch { }
+                while (alive && Now - now < everyMs)
+                {
+                    try
+                    {
+                        if (!s.Poll((int)Math.Max(1, everyMs - (Now - now)) * 1000, SelectMode.SelectRead)) break;
+                        int n = s.Receive(buf); long at;
+                        if (n < 2) continue;
+                        int got = buf[0] << 8 | buf[1];
+                        if (pending.TryGetValue(got, out at)) { pending.Remove(got); st.Add(Now, true, Now - at); }
+                    }
+                    catch { Thread.Sleep(5); }
+                }
+                foreach (var k in pending.Where(x => Now - x.Value > timeoutMs).Select(x => x.Key).ToList()) { pending.Remove(k); st.Add(Now, false, 0); }
+            }
+            if (s != null) s.Close();
+        }
+
         void ProbeLoop(string target, int everyMs, int timeoutMs, LineStats st)
         {
             var ping = new Ping();
@@ -616,7 +745,7 @@ namespace LineGuard
                 if (st != Vpn || Running)
                 {
                     bool ok = false; long rtt = 0;
-                    try { var r = ping.Send(target, timeoutMs, buf); ok = r.Status == IPStatus.Success; rtt = r.RoundtripTime; }
+                    if (st != Smart || smartUp) try { var r = ping.Send(target, timeoutMs, buf); ok = r.Status == IPStatus.Success; rtt = r.RoundtripTime; }
                     catch { }
                     st.Add(Now, ok, rtt);
                 }
@@ -653,7 +782,7 @@ namespace LineGuard
                     else if (smartSince >= 0) { S.SmartMsTotal += t - smartSince; smartSince = -1; }
                     Path = now;
                 }
-                Log(now == PathKind.Smart ? "下りが Smart に移りました（Starlink の途切れ）" : "下りが Starlink に戻りました");
+                Log(now == PathKind.Smart ? "下りが Smart に移りました" : "下りが Starlink に戻りました");
             }
         }
 
@@ -1139,9 +1268,9 @@ if ($on) {
             nuFail.ValueChanged += (s, e) => { eng.S.FailMs = (int)nuFail.Value; eng.S.Save(); };
             tSet.Controls.Add(nuFail);
             y += 40;
-            tSet.Controls.Add(new Label { Text = "Smart の写しを遅らせる時間（ミリ秒、下りを Starlink に寄せる）", Left = 20, Top = y + 4, AutoSize = true });
-            nuRecover = new NumericUpDown { Left = 400, Top = y + 26, Width = 110, Minimum = 0, Maximum = 500, Increment = 10, Value = Clamp(eng.S.SmartDelayMs, 0, 500) };
-            nuRecover.ValueChanged += (s, e) => { eng.S.SmartDelayMs = (int)nuRecover.Value; eng.S.Save(); };
+            tSet.Controls.Add(new Label { Text = "Smart の写しを遅らせる時間の下限（ミリ秒）", Left = 20, Top = y + 4, AutoSize = true });
+            nuRecover = new NumericUpDown { Left = 400, Top = y + 26, Width = 110, Minimum = 0, Maximum = 300, Increment = 10, Value = Clamp(eng.S.SmartDelayMinMs, 0, 300) };
+            nuRecover.ValueChanged += (s, e) => { eng.S.SmartDelayMinMs = (int)nuRecover.Value; eng.S.Save(); };
             y += 26;
             tSet.Controls.Add(nuRecover);
             y += 48;
@@ -1279,8 +1408,9 @@ if ($on) {
 
             bool starOk = eng.StarHealthy(now), smartOk = eng.SmartHealthy(now);
             eng.Star.Get(out loss, out rtt, out cnt);
-            lblStar.Text = string.Format("{0}　遅延 {1}　損失 {2}%", starOk ? "つながっている" : "途切れている", Ms(rtt), loss);
-            lblStar.ForeColor = starOk ? Color.Black : Color.Firebrick;
+            loss = Math.Max(0, eng.StarLoss(now, 30000, 15));
+            lblStar.Text = string.Format("{0}　遅延 {1}　損失 {2}%", !starOk ? "途切れている" : eng.StarWeak ? "弱い" : "つながっている", Ms(rtt), loss);
+            lblStar.ForeColor = starOk && !eng.StarWeak ? Color.Black : Color.Firebrick;
             eng.Smart.Get(out loss, out rtt, out cnt);
             lblSmart.Text = string.Format("{0}　遅延 {1}　損失 {2}%", smartOk ? "つながっている" : "途切れている", Ms(rtt), loss);
             lblSmart.ForeColor = smartOk ? Color.Black : Color.Firebrick;
